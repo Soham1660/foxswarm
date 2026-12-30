@@ -71,6 +71,102 @@ class TestMaxQualityArenaV55(unittest.TestCase):
             self.assertNotIn("StudioMobileDock", blob)
             self.assertNotIn("Ultimate_AI_Workspace", blob)
 
+    def test_mobile_native_profile_detection_and_web_isolation(self):
+        with tempfile.TemporaryDirectory() as mobile, tempfile.TemporaryDirectory() as web, tempfile.TemporaryDirectory() as empty:
+            with open(os.path.join(mobile, "app.json"), "w", encoding="utf-8") as f:
+                f.write("{}")
+            with open(os.path.join(mobile, "package.json"), "w", encoding="utf-8") as f:
+                json.dump({"dependencies": {"expo": "*", "react-native": "*", "react": "*"}}, f)
+            with open(os.path.join(web, "package.json"), "w", encoding="utf-8") as f:
+                json.dump({"dependencies": {"react": "*", "next": "*"}}, f)
+
+            def detect(task, work_dir):
+                return arena_core.detect_and_blend_studios(
+                    task, work_dir, self.profiles,
+                    enabled_mcp_names=set(), installed_skill_names=set(),
+                )
+
+            for task in ("Build an Expo app", "Build a React Native app"):
+                with self.subTest(task=task):
+                    blend = detect(task, mobile)
+                    self.assertEqual(blend["active_studios"][0], "mobile_native")
+                    gates = {gate["id"] for gate in blend["hard_quality_gates"]}
+                    self.assertIn("mobile_native_touch_targets", gates)
+                    self.assertIn("mobile_native_build", gates)
+            for task in ("SwiftUI", "Kotlin", "Jetpack Compose", "Capacitor", "React Native"):
+                with self.subTest(task=task):
+                    self.assertEqual(detect(task, empty)["active_studios"][0], "mobile_native")
+            web_blend = detect("Build a responsive Next.js dashboard in React", web)
+            self.assertEqual(web_blend["active_studios"][0], "apps_web_ui")
+            self.assertNotIn("mobile_native", web_blend["active_studios"])
+
+    def test_mobile_native_workspace_and_intent_boundaries(self):
+        def write(root, name, contents=""):
+            path = os.path.join(root, name)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(contents)
+
+        def detect(task, root, explicit=None):
+            return arena_core.detect_and_blend_studios(
+                task, root, self.profiles, explicit_studios=explicit,
+                enabled_mcp_names=set(), installed_skill_names=set(),
+            )
+
+        with tempfile.TemporaryDirectory() as empty, tempfile.TemporaryDirectory() as expo:
+            write(expo, "app.json", "{}")
+            write(expo, "package.json", '{"dependencies":{"expo":"*","react-native":"*","react":"*"}}')
+            write(expo, "components/Login.tsx")
+            for root in (empty, expo):
+                with self.subTest(case="native", root=root):
+                    blend = detect("Build a React Native login screen", root)
+                    self.assertEqual(blend["active_studios"][0], "mobile_native")
+                    self.assertNotIn("apps_web_ui", blend["active_studios"])
+                    self.assertNotIn("ui_multi_viewport_visual", {g["id"] for g in blend["hard_quality_gates"]})
+                with self.subTest(case="mixed", root=root):
+                    blended = detect("Build a React web page and a React Native app", root)
+                    self.assertIn("apps_web_ui", blended["active_studios"])
+                    self.assertIn("mobile_native", blended["active_studios"])
+            for task in ("Refactor backend", "Implement database API", "Create a website", "Refactor backend API for login flow"):
+                with self.subTest(case="non-native", task=task):
+                    self.assertNotIn("mobile_native", detect(task, expo)["active_studios"])
+            self.assertEqual(detect("Refactor backend", expo, ["mobile_native"])["active_studios"], ["mobile_native"])
+            self.assertIn("mobile_native", detect("Refactor the login flow", expo)["active_studios"])
+            generic_web = detect("Design a website with accessible touch targets", empty)
+            self.assertIn("apps_web_ui", generic_web["active_studios"])
+            self.assertNotIn("mobile_native", generic_web["active_studios"])
+
+        for name in ("build.gradle", "build.gradle.kts"):
+            with tempfile.TemporaryDirectory() as jvm, self.subTest(case="gradle", filename=name):
+                write(jvm, name, 'plugins { id("java") }')
+                write(jvm, "src/Server.kt", "class Server")
+                self.assertNotIn("mobile_native", detect("Update dependencies", jvm)["active_studios"])
+
+        with tempfile.TemporaryDirectory() as android, self.subTest(case="android-plugin"):
+            write(android, "build.gradle.kts", 'plugins { id("com.android.application") }')
+            self.assertIn("mobile_native", detect("Refactor the login flow", android)["active_studios"])
+        with tempfile.TemporaryDirectory() as android, self.subTest(case="android-manifest"):
+            write(android, "app/build.gradle", "plugins { alias(libs.plugins.android.application) }")
+            write(android, "app/src/main/AndroidManifest.xml", "<manifest/>")
+            self.assertIn("mobile_native", detect("Refactor the login flow", android)["active_studios"])
+
+        for source, project in (("ContentView.swift", "App.xcodeproj"),
+                                ("App/App/ContentView.swift", "App/App.xcodeproj")):
+            with tempfile.TemporaryDirectory() as ios, tempfile.TemporaryDirectory() as mac:
+                with self.subTest(case="xcode", layout=source):
+                    for root, sdk in ((ios, "iphoneos"), (mac, "macosx")):
+                        write(root, project + "/project.pbxproj", f"SDKROOT = {sdk};")
+                        write(root, "App.xcworkspace/contents.xcworkspacedata", "<Workspace/>")
+                        write(root, source, "import SwiftUI")
+                    self.assertIn("mobile_native", detect("Refactor the login flow", ios)["active_studios"])
+                    self.assertNotIn("mobile_native", detect("Refactor the login flow", mac)["active_studios"])
+                    self.assertNotIn("mobile_native", detect("Refactor backend", ios)["active_studios"])
+
+        with tempfile.TemporaryDirectory() as primary:
+            write(primary, "app.json", "{}")
+            write(primary, "eas.json", "{}")
+            self.assertNotIn("mobile_native", detect("Refactor backend", primary)["active_studios"])
+
     def test_02_plugin_mcps_discovered_and_blended(self):
         # Dynamic MCP discovery with ZERO hardcoded PLUGIN_MCP_MAP across config, plugins, and optional gateway
         self.assertFalse(hasattr(arena_core, "PLUGIN_MCP_MAP"))
@@ -9000,6 +9096,9 @@ class TestMaxQualityArenaV55(unittest.TestCase):
                 ["apps_web_ui"],
                 ["apps_web_ui", "3d_webgl"],
                 ["apps_web_ui", "video_motion"],
+                ["mobile_native"],
+                ["mobile_native", "ai_visuals_brand"],
+                ["mobile_native", "video_motion"],
                 ["games"],
                 ["games", "3d_webgl"],
                 ["code_strategy"],
@@ -9065,6 +9164,15 @@ class TestMaxQualityArenaV55(unittest.TestCase):
             kept_basenames = sorted(os.path.basename(t["root"]) for t in filtered_hybrid)
             self.assertEqual(
                 kept_basenames,
+                ["desktop-app", "game-app", "mobile-app", "saas-with-player", "web-app"],
+            )
+
+            # Hybrid mobile_native + ai_visuals_brand also preserves Expo/app launch proof enforcement
+            filtered_mobile_brand = arena_core.filter_runnable_targets_for_launch_proof(
+                raw_all, active_studios=["mobile_native", "ai_visuals_brand"]
+            )
+            self.assertEqual(
+                sorted(os.path.basename(t["root"]) for t in filtered_mobile_brand),
                 ["desktop-app", "game-app", "mobile-app", "saas-with-player", "web-app"],
             )
 

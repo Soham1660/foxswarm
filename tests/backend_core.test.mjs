@@ -2230,8 +2230,8 @@ describe('FoxSwarm v21 - bundle budget, new-launch epoch, MCP stdio & Sidecar HT
     }
   });
 
-  const startStandalone = async (args) => {
-    const child = spawn(process.execPath, [sidecarMainPath, '--standalone', ...args], {
+  const startStandalone = async (args, nodeArgs = []) => {
+    const child = spawn(process.execPath, [...nodeArgs, sidecarMainPath, '--standalone', ...args], {
       cwd: pluginRoot,
       env: childEnv(),
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -2304,6 +2304,30 @@ describe('FoxSwarm v21 - bundle budget, new-launch epoch, MCP stdio & Sidecar HT
       }
       assert.equal(await statusFor(port, { Host: `evil.example:${port}` }), 400);
       assert.equal(await statusFor(port, { Host: `203.0.113.7:${port}` }), 400);
+    } finally {
+      await stopChild(child);
+    }
+  });
+
+  it('(d6) --host ::0 is the same wildcard as ::, and an address the machine gets later is accepted', async () => {
+    // The first read of the interfaces finds nothing, later ones a new address.
+    const preload = `import os from 'node:os';
+      import { syncBuiltinESMExports } from 'node:module';
+      let reads = 0;
+      os.networkInterfaces = () => (reads++ ? { en9: [{ address: '203.0.113.9' }] } : {});
+      syncBuiltinESMExports();`;
+    const port = await findFreePort();
+    const { child, out } = await startStandalone(
+      ['--host', '::0', '--port', String(port)],
+      ['--import', `data:text/javascript,${encodeURIComponent(preload)}`],
+    );
+    try {
+      if (/EAFNOSUPPORT|EADDRNOTAVAIL/.test(out.stderr)) return; // no IPv6 on this machine
+      assert.ok(out.stdout.includes(`listening on http://127.0.0.1:${port}`), out.stdout + out.stderr);
+      const added = { Host: `203.0.113.9:${port}` };
+      assert.equal(await statusFor(port, added), 400);
+      assert.equal(await statusFor(port, added), 200);
+      assert.equal(await statusFor(port, { Host: `evil.example:${port}` }), 400);
     } finally {
       await stopChild(child);
     }

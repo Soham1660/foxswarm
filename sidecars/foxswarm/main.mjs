@@ -528,9 +528,13 @@ function isLoopbackHost(host) {
   return host === 'localhost' || formatUrlHost(host) === '[::1]' || (isIP(host) === 4 && host.startsWith('127.'));
 }
 
+function isWildcardHost(host) {
+  return host === '0.0.0.0' || formatUrlHost(host) === '[::]';
+}
+
 /** Extra Host header values accepted when bound beyond the default. Names stay refused, which blocks DNS rebinding. */
 function allowedHostsFor(host) {
-  if (host !== '0.0.0.0' && host !== '::') return new Set([formatUrlHost(host)]);
+  if (!isWildcardHost(host)) return new Set([formatUrlHost(host)]);
   const addresses = Object.values(networkInterfaces()).flat().filter(Boolean).map((a) => a.address);
   return new Set(addresses.filter((a) => !a.includes('%')).map(formatUrlHost));
 }
@@ -1066,10 +1070,10 @@ async function runStandalone({ port, host, demo }) {
   let activeJuryNoteUploads = 0;
 
   let boundPort = port;
-  const allowedHosts = allowedHostsFor(host);
-  const isWildcard = host === '0.0.0.0' || host === '::';
-  const urlHost = isWildcard ? DEFAULT_STANDALONE_HOST : formatUrlHost(host);
+  const urlHost = isWildcardHost(host) ? DEFAULT_STANDALONE_HOST : formatUrlHost(host);
   const server = createServer((req, res) => {
+    // Read per request: a wildcard bind also covers addresses the machine gets later.
+    const allowedHosts = allowedHostsFor(host);
     if (!isAllowedLocalHostHeader(req.headers?.host, boundPort, allowedHosts)) {
       res.writeHead(400, {
         'Content-Type': 'application/json; charset=utf-8',
